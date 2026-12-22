@@ -1,0 +1,14 @@
+{
+  "name": "tigr_brotli",
+  "description": "Brotli (RFC 7932) decoder for Tigr with the built-in static dictionary: one-shot and streaming file decompression for Android new.dat.br ROM files.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "brotli"
+  ],
+  "verified_targets": []
+}
