@@ -1,14 +1,28 @@
 {
-  "name": "tigr_brotli",
-  "description": "Brotli (RFC 7932) decoder for Tigr with the built-in static dictionary: one-shot and streaming file decompression for Android new.dat.br ROM files.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
-  "latest": "",
-  "versions": {},
-  "imports": [
-    "brotli"
-  ],
-  "verified_targets": []
+    "name":  "tigr_brotli",
+    "description":  "Brotli (RFC 7932) decoder for Tigr with the built-in static dictionary: one-shot and streaming file decompression for Android new.dat.br ROM files.",
+    "summary":  "Decode Brotli (RFC 7932) streams in pure Tigr, with the static dictionary and transforms: in-memory decompress and chunked file decompress for Android new.dat.br ROM images; bad input raises ValueError.",
+    "domain":  "compression",
+    "use_when":  "Unpack system, vendor or product new.dat.br from an Android OTA or ROM before sdat2img or block-image tools; decode only, no brotli compression.",
+    "keywords":  [
+                     "brotli",
+                     "br",
+                     "new.dat.br",
+                     "decompress",
+                     "rfc7932",
+                     "android",
+                     "rom",
+                     "ota",
+                     "compression"
+                 ],
+    "latest":  "",
+    "versions":  {
+
+                 },
+    "imports":  [
+                    "brotli"
+                ],
+    "verified_targets":  [
+                             "windows-x64"
+                         ]
 }

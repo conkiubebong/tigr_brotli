@@ -1,0 +1,19 @@
+"""tigr_brotli benchmark: decode a .br file to a file and report MB/s of output.
+
+    daomai build tests/bench.tg -o bench.exe --release --path . --path ../tigr_win32
+    bench.exe IN.br OUT.bin
+"""
+
+import sys
+import time
+from brotli.files import brotli_file_decompress
+
+
+def main(args: list[str]) -> None:
+    t0: float = time.monotonic()
+    n: int = brotli_file_decompress(args[0], args[1])
+    t1: float = time.monotonic()
+    print("tigr_brotli decode_MBps", float(n) / 1000000.0 / (t1 - t0), "out", n, "bytes in", t1 - t0, "s")
+
+
+main(sys.argv[1:])

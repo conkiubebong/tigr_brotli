@@ -1,1 +1,1473 @@
-# brotli: public re-exports for tigr_brotli
+"""Brotli (RFC 7932) decoder with the built-in static dictionary.
+
+`brotli_decompress(data)` decodes one stream held in memory. `brotli.files.brotli_file_decompress`
+decodes a file to a file, holding at most the stream window (16 MiB of output at most) in memory.
+Malformed, truncated or oversized input raises ValueError.
+
+The decoder logic follows google/brotli (MIT, https://github.com/google/brotli v1.2.1): the
+prefix code builder, context maps, block switching, distance codes, the static dictionary and its
+121 transforms. The stream is decoded in one pass: input is read in 1 MiB chunks from a
+BrotliSource and output leaves through a BrotliSink whenever the ring buffer wraps.
+Large-window streams (window bits above 24) are not supported.
+"""
+
+from brotli.tables import CTX_LUT, TR_PS, TR_PRE, TR_TYPE, TR_SUF
+from brotli.dictdata import DICT_SIZE, DICT_B64_0, DICT_B64_1, DICT_B64_2, DICT_B64_3
+
+_CHUNK: int = 1048576
+_FLUSH_PIECE: int = 1048576
+_MAX_DIST: int = 2147483644
+_R: int = 8
+_RS: int = 256
+
+_DICT: list[int] = []
+
+CL_ORDER: list[int] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+CL_PLEN: list[int] = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+CL_PVAL: list[int] = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+BL_OFF: list[int] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+BL_BITS: list[int] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+INS_OFF: list[int] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+INS_BITS: list[int] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+CPY_OFF: list[int] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+CPY_BITS: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+CELL_INS: list[int] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+CELL_CPY: list[int] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+DICT_SIZE_BITS: list[int] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+
+
+def _fail(message: str) -> None:
+    raise ValueError("tigr_brotli: " + message)
+
+
+def _bitlen(x: int) -> int:
+    n: int = 0
+    while x > 0:
+        n += 1
+        x >>= 1
+    return n
+
+
+class BrotliSource:
+    """Where the compressed bytes come from. Subclasses override `read_into` and `size`."""
+
+    def read_into(self, buf: list[int], off: int, n: int) -> int:
+        """Store up to `n` bytes of the data at `off` in buf[0:n]; returns how many (fewer only
+        at the end of the data)."""
+        return 0
+
+    def size(self) -> int:
+        """Total size in bytes."""
+        return 0
+
+
+class MemSource(BrotliSource):
+    """Compressed data held in memory."""
+    data: list[int]
+
+    def __init__(self, data: list[int]) -> None:
+        self.data = [0] * len(data)
+        if len(data) > 0:
+            self.data.copy_from(data, 0, 0, len(data))
+
+    def read_into(self, buf: list[int], off: int, n: int) -> int:
+        if off >= len(self.data) or n <= 0:
+            return 0
+        m: int = n
+        if off + m > len(self.data):
+            m = len(self.data) - off
+        buf.copy_from(self.data, off, 0, m)
+        return m
+
+    def size(self) -> int:
+        return len(self.data)
+
+
+class BrotliSink:
+    """Where decoded bytes go. Subclasses override `write_range`."""
+
+    def write_range(self, buf: list[int], start: int, n: int) -> None:
+        """Take buf[start:start+n]; the buffer is reused after the call."""
+        pass
+
+
+class MemSink(BrotliSink):
+    """Collects the decoded bytes in a list."""
+    out: list[int]
+    used: int
+
+    def __init__(self) -> None:
+        self.out = []
+        self.used = 0
+
+    def write_range(self, buf: list[int], start: int, n: int) -> None:
+        need: int = self.used + n
+        if need > len(self.out):
+            cap: int = len(self.out) * 2
+            if cap < need:
+                cap = need
+            if cap < 65536:
+                cap = 65536
+            self.out.resize(cap)
+        if n > 0:
+            self.out.copy_from(buf, start, self.used, n)
+        self.used = need
+
+    def result(self) -> list[int]:
+        self.out.resize(self.used)
+        return self.out
+
+
+class BrotliDecoder:
+    """One decode of one Brotli stream: `BrotliDecoder(src, sink, max_output).run()`."""
+    src: BrotliSource
+    sink: BrotliSink
+    max_output: int
+    src_pos: int
+    src_size: int
+    inp: list[int]
+    ip: int
+    il: int
+    bb: int
+    nb: int
+    pad: int
+    ring: list[int]
+    rsize: int
+    mask: int
+    full: int
+    pos: int
+    fl: int
+    base: int
+    wmax: int
+    T: list[int]
+    rev8: list[int]
+    revr: list[int]
+    ci_off: list[int]
+    ci_bits: list[int]
+    cc_off: list[int]
+    cc_bits: list[int]
+    c_imp: list[int]
+    c_ctx: list[int]
+    dict_offs: list[int]
+    ntypes: list[int]
+    btype: list[int]
+    blen: list[int]
+    rbt: list[int]
+    bt_t: list[int]
+    bl_t: list[int]
+    cmode: list[int]
+    ltriv: list[int]
+    lit_map: list[int]
+    cmd_t: list[int]
+    dist_map: list[int]
+    dist_xb: list[int]
+    dist_off: list[int]
+    npostfix: int
+    d0: int
+    d1: int
+    d2: int
+    d3: int
+
+    def __init__(self, src: BrotliSource, sink: BrotliSink, max_output: int) -> None:
+        self.src = src
+        self.sink = sink
+        self.max_output = max_output
+        self.src_pos = 0
+        self.src_size = src.size()
+        n_in: int = src.size()
+        if n_in > _CHUNK:
+            n_in = _CHUNK
+        self.inp = [0] * n_in
+        self.ip = 0
+        self.il = 0
+        self.bb = 0
+        self.nb = 0
+        self.pad = 0
+        self.ring = []
+        self.rsize = 0
+        self.mask = 0
+        self.full = 0
+        self.pos = 0
+        self.fl = 0
+        self.base = 0
+        self.wmax = 0
+        self.T = []
+        self.rev8 = []
+        for i in range(256):
+            r: int = 0
+            for b in range(8):
+                if (i >> b) & 1:
+                    r |= 128 >> b
+            self.rev8.append(r)
+        self.revr = []
+        for i2 in range(_RS):
+            r2: int = 0
+            for b2 in range(_R):
+                if (i2 >> b2) & 1:
+                    r2 |= (1 << (_R - 1)) >> b2
+            self.revr.append(r2)
+        self.ci_off = []
+        self.ci_bits = []
+        self.cc_off = []
+        self.cc_bits = []
+        self.c_imp = []
+        self.c_ctx = []
+        for cs in range(704):
+            cell: int = cs >> 6
+            ic: int = CELL_INS[cell] + ((cs >> 3) & 7)
+            cc: int = CELL_CPY[cell] + (cs & 7)
+            self.ci_off.append(INS_OFF[ic])
+            self.ci_bits.append(INS_BITS[ic])
+            self.cc_off.append(CPY_OFF[cc])
+            self.cc_bits.append(CPY_BITS[cc])
+            if cell < 2:
+                self.c_imp.append(1)
+            else:
+                self.c_imp.append(0)
+            cl: int = CPY_OFF[cc] - 2
+            if cl > 3:
+                cl = 3
+            self.c_ctx.append(cl)
+        self.dict_offs = [0] * 25
+        for L in range(4, 24):
+            self.dict_offs[L + 1] = self.dict_offs[L] + L * (1 << DICT_SIZE_BITS[L])
+        self.ntypes = [1, 1, 1]
+        self.btype = [0, 0, 0]
+        self.blen = [16777216, 16777216, 16777216]
+        self.rbt = [1, 0, 1, 0, 1, 0]
+        self.bt_t = [0, 0, 0]
+        self.bl_t = [0, 0, 0]
+        self.cmode = []
+        self.ltriv = []
+        self.lit_map = []
+        self.cmd_t = []
+        self.dist_map = []
+        self.dist_xb = []
+        self.dist_off = []
+        self.npostfix = 0
+        self.d0 = 4
+        self.d1 = 11
+        self.d2 = 15
+        self.d3 = 16
+
+    # ---- input -----------------------------------------------------------------------------
+
+    def _more(self) -> bool:
+        if self.src_pos >= self.src_size:
+            return False
+        n: int = self.src_size - self.src_pos
+        if n > len(self.inp):
+            n = len(self.inp)
+        got: int = self.src.read_into(self.inp, self.src_pos, n)
+        if got <= 0:
+            return False
+        self.ip = 0
+        self.il = got
+        self.src_pos += got
+        return True
+
+    def _fill(self, need: int) -> None:
+        """Make sure at least `need` (at most 32) bits are in the bit buffer. Past the end of the
+        input zero bits are supplied and counted in `pad`; using them is an error."""
+        while self.nb < need:
+            if self.ip >= self.il:
+                if not self._more():
+                    self.pad += 8
+                    self.nb += 8
+                    continue
+            self.bb |= self.inp[self.ip] << self.nb
+            self.ip += 1
+            self.nb += 8
+
+    def _bits(self, n: int) -> int:
+        if n == 0:
+            return 0
+        self._fill(n)
+        v: int = self.bb & ((1 << n) - 1)
+        self.bb >>= n
+        self.nb -= n
+        if self.pad > self.nb:
+            _fail("truncated input")
+        return v
+
+    def _sym(self, t: int) -> int:
+        """Decode one symbol with the prefix code at offset `t` of the table list."""
+        self._fill(16)
+        bb: int = self.bb
+        T: list[int] = self.T
+        e: int = T[t + (bb & 255)]
+        n: int = e >> 16
+        if n > 8:
+            e = T[t + (e & 65535) + ((bb >> 8) & ((1 << (n - 8)) - 1))]
+            n = (e >> 16) + 8
+        self.bb = bb >> n
+        self.nb -= n
+        if self.pad > self.nb:
+            _fail("truncated input")
+        return e & 65535
+
+    # ---- prefix codes ----------------------------------------------------------------------
+
+    def _build(self, lens: list[int], n: int) -> int:
+        """Build the two-level decoding table of the code lengths lens[0:n] (max 15) and append it
+        to the table list; returns its offset. Entries are (bits << 16) | symbol; an entry of
+        more than 8 bits points to a second-level table: (8 + table bits) << 16 | offset."""
+        count: list[int] = [0] * 16
+        for s in range(n):
+            count[lens[s]] += 1
+        count[0] = 0
+        start: list[int] = [0] * 17
+        acc: int = 0
+        for l in range(1, 16):
+            start[l] = acc
+            acc += count[l]
+        srt: list[int] = [0] * (acc + 1)
+        fill: list[int] = start[0:17]
+        maxlen: int = 0
+        for s2 in range(n):
+            l2: int = lens[s2]
+            if l2 != 0:
+                srt[fill[l2]] = s2
+                fill[l2] += 1
+                if l2 > maxlen:
+                    maxlen = l2
+        tab: list[int] = [0] * _RS
+        rev8: list[int] = self.rev8
+        revr: list[int] = self.revr
+        table_bits: int = _R
+        table_size: int = _RS
+        total_size: int = _RS
+        if table_bits > maxlen:
+            table_bits = maxlen
+            table_size = 1 << table_bits
+        key: int = 0
+        key_step: int = 1 << (_R - 1)
+        bits: int = 1
+        step: int = 2
+        si: int = 0
+        while bits <= table_bits:
+            c: int = count[bits]
+            while c > 0:
+                code: int = (bits << 16) | srt[si]
+                si += 1
+                idx: int = revr[key]
+                while idx < table_size:
+                    tab[idx] = code
+                    idx += step
+                key += key_step
+                c -= 1
+            step <<= 1
+            key_step >>= 1
+            bits += 1
+        while table_size != total_size:
+            for j in range(table_size):
+                tab[table_size + j] = tab[j]
+            table_size <<= 1
+        if maxlen > _R:
+            key_step = 1
+            sub_key: int = 256
+            sub_key_step: int = 128
+            step = 2
+            toff: int = 0
+            ln: int = _R + 1
+            while ln <= maxlen:
+                while count[ln] != 0:
+                    if sub_key == 256:
+                        toff += table_size
+                        left: int = 1 << (ln - _R)
+                        ll: int = ln
+                        while ll < 15:
+                            left -= count[ll]
+                            if left <= 0:
+                                break
+                            ll += 1
+                            left <<= 1
+                        table_bits = ll - _R
+                        table_size = 1 << table_bits
+                        total_size += table_size
+                        sub_key = revr[key]
+                        key += key_step
+                        tab[sub_key] = ((table_bits + _R) << 16) | toff
+                        for j2 in range(table_size):
+                            tab.append(0)
+                        sub_key = 0
+                    code2: int = ((ln - _R) << 16) | srt[si]
+                    si += 1
+                    idx2: int = rev8[sub_key]
+                    while idx2 < table_size:
+                        tab[toff + idx2] = code2
+                        idx2 += step
+                    sub_key += sub_key_step
+                    count[ln] -= 1
+                step <<= 1
+                sub_key_step >>= 1
+                ln += 1
+        base: int = len(self.T)
+        self.T.extend(tab)
+        return base
+
+    def _build_simple(self, val: list[int], kind: int) -> int:
+        """Table for a simple prefix code. `kind` is the number of symbols minus one (0 to 2), 3
+        for four symbols of equal length, 4 for four symbols of lengths 1, 2, 3 and 3."""
+        tab: list[int] = [0] * _RS
+        size: int = 1
+        if kind == 0:
+            for j0 in range(_RS):
+                tab[j0] = val[0]
+            size = _RS
+        elif kind == 1:
+            a: int = val[0]
+            b: int = val[1]
+            if b < a:
+                a = val[1]
+                b = val[0]
+            tab[0] = (1 << 16) | a
+            tab[1] = (1 << 16) | b
+            size = 2
+        elif kind == 2:
+            tab[0] = (1 << 16) | val[0]
+            tab[2] = (1 << 16) | val[0]
+            x: int = val[1]
+            y: int = val[2]
+            if y < x:
+                x = val[2]
+                y = val[1]
+            tab[1] = (2 << 16) | x
+            tab[3] = (2 << 16) | y
+            size = 4
+        elif kind == 3:
+            vs: list[int] = val[0:4]
+            for i in range(3):
+                for k in range(i + 1, 4):
+                    if vs[k] < vs[i]:
+                        t: int = vs[k]
+                        vs[k] = vs[i]
+                        vs[i] = t
+            tab[0] = (2 << 16) | vs[0]
+            tab[2] = (2 << 16) | vs[1]
+            tab[1] = (2 << 16) | vs[2]
+            tab[3] = (2 << 16) | vs[3]
+            size = 4
+        else:
+            v3: int = val[2]
+            v4: int = val[3]
+            if v4 < v3:
+                v3 = val[3]
+                v4 = val[2]
+            tab[0] = (1 << 16) | val[0]
+            tab[1] = (2 << 16) | val[1]
+            tab[2] = (1 << 16) | val[0]
+            tab[3] = (3 << 16) | v3
+            tab[4] = (1 << 16) | val[0]
+            tab[5] = (2 << 16) | val[1]
+            tab[6] = (1 << 16) | val[0]
+            tab[7] = (3 << 16) | v4
+            size = 8
+        while size != _RS:
+            for j in range(size):
+                tab[size + j] = tab[j]
+            size <<= 1
+        base: int = len(self.T)
+        self.T.extend(tab)
+        return base
+    def _read_code(self, alpha_max: int, alpha_limit: int) -> int:
+        """Read one prefix code of an alphabet of `alpha_max` symbols (symbols below `alpha_limit`
+        are allowed); returns the offset of its table."""
+        htype: int = self._bits(2)
+        if htype == 1:
+            nsym: int = self._bits(2) + 1
+            maxbits: int = _bitlen(alpha_max - 1)
+            vals: list[int] = []
+            for i in range(nsym):
+                v: int = self._bits(maxbits)
+                if v >= alpha_limit:
+                    _fail("simple prefix code symbol out of range")
+                vals.append(v)
+            for i2 in range(nsym):
+                for k in range(i2 + 1, nsym):
+                    if vals[i2] == vals[k]:
+                        _fail("simple prefix code repeats a symbol")
+            if nsym == 4:
+                if self._bits(1) == 0:
+                    return self._build_simple(vals, 3)
+                return self._build_simple(vals, 4)
+            return self._build_simple(vals, nsym - 1)
+        # complex prefix code: code lengths of the code length code, then the code lengths
+        clcl: list[int] = [0] * 18
+        space: int = 32
+        num_codes: int = 0
+        i3: int = htype
+        while i3 < 18:
+            self._fill(4)
+            ix: int = self.bb & 15
+            pl: int = CL_PLEN[ix]
+            self.bb >>= pl
+            self.nb -= pl
+            if self.pad > self.nb:
+                _fail("truncated input")
+            cv: int = CL_PVAL[ix]
+            clcl[CL_ORDER[i3]] = cv
+            if cv != 0:
+                space -= 32 >> cv
+                num_codes += 1
+                if space <= 0:
+                    break
+            i3 += 1
+        if not (num_codes == 1 or space == 0):
+            _fail("invalid code length code")
+        cl: list[int] = [0] * 32
+        if num_codes == 1:
+            only: int = 0
+            for s in range(18):
+                if clcl[s] != 0:
+                    only = s
+            for j in range(32):
+                cl[j] = only
+        else:
+            ccount: list[int] = [0] * 6
+            for s2 in range(18):
+                ccount[clcl[s2]] += 1
+            ccount[0] = 0
+            cstart: list[int] = [0] * 7
+            cacc: int = 0
+            for l in range(1, 6):
+                cstart[l] = cacc
+                cacc += ccount[l]
+            csrt: list[int] = [0] * 18
+            for s3 in range(18):
+                l3: int = clcl[s3]
+                if l3 != 0:
+                    csrt[cstart[l3]] = s3
+                    cstart[l3] += 1
+            rev8: list[int] = self.rev8
+            key: int = 0
+            key_step: int = 128
+            step: int = 2
+            si: int = 0
+            for bits in range(1, 6):
+                c: int = ccount[bits]
+                while c > 0:
+                    code: int = (bits << 16) | csrt[si]
+                    si += 1
+                    idx: int = rev8[key]
+                    while idx < 32:
+                        cl[idx] = code
+                        idx += step
+                    key += key_step
+                    c -= 1
+                step <<= 1
+                key_step >>= 1
+        lens: list[int] = [0] * alpha_limit
+        symbol: int = 0
+        prev_len: int = 8
+        repeat: int = 0
+        repeat_len: int = 0
+        space2: int = 32768
+        while symbol < alpha_limit and space2 > 0:
+            self._fill(16)
+            e: int = cl[self.bb & 31]
+            n: int = e >> 16
+            self.bb >>= n
+            self.nb -= n
+            code_len: int = e & 65535
+            if code_len < 16:
+                repeat = 0
+                if code_len != 0:
+                    lens[symbol] = code_len
+                    prev_len = code_len
+                    space2 -= 32768 >> code_len
+                symbol += 1
+            else:
+                extra: int = 3
+                new_len: int = 0
+                if code_len == 16:
+                    extra = 2
+                    new_len = prev_len
+                delta: int = self.bb & ((1 << extra) - 1)
+                self.bb >>= extra
+                self.nb -= extra
+                if repeat_len != new_len:
+                    repeat = 0
+                    repeat_len = new_len
+                old_repeat: int = repeat
+                if repeat > 0:
+                    repeat -= 2
+                    repeat <<= extra
+                repeat += delta + 3
+                delta = repeat - old_repeat
+                if symbol + delta > alpha_limit:
+                    _fail("prefix code lengths overflow the alphabet")
+                if repeat_len != 0:
+                    for r in range(delta):
+                        lens[symbol + r] = repeat_len
+                    space2 -= delta << (15 - repeat_len)
+                symbol += delta
+            if self.pad > self.nb:
+                _fail("truncated input")
+        if space2 != 0:
+            _fail("prefix code lengths do not fill the code space")
+        return self._build(lens, alpha_limit)
+
+    def _varlen8(self) -> int:
+        if self._bits(1) == 0:
+            return 0
+        n: int = self._bits(3)
+        if n == 0:
+            return 1
+        return self._bits(n) + (1 << n)
+
+    def _block_len(self, t: int) -> int:
+        code: int = self._sym(t)
+        return BL_OFF[code] + self._bits(BL_BITS[code])
+
+    def _context_map(self, size: int) -> list[int]:
+        """Read a context map of `size` entries. The map has one extra element at the end: the
+        number of trees."""
+        num: int = self._varlen8() + 1
+        cmap: list[int] = [0] * (size + 1)
+        cmap[size] = num
+        if num <= 1:
+            return cmap
+        self._fill(5)
+        rle_max: int = 0
+        if (self.bb & 1) != 0:
+            rle_max = ((self.bb >> 1) & 15) + 1
+            self.bb >>= 5
+            self.nb -= 5
+        else:
+            self.bb >>= 1
+            self.nb -= 1
+        alpha: int = num + rle_max
+        t: int = self._read_code(alpha, alpha)
+        idx: int = 0
+        while idx < size:
+            code: int = self._sym(t)
+            if code == 0:
+                idx += 1
+            elif code > rle_max:
+                cmap[idx] = code - rle_max
+                idx += 1
+            else:
+                reps: int = self._bits(code) + (1 << code)
+                if idx + reps > size:
+                    _fail("context map run overflows the map")
+                idx += reps
+        if self._bits(1) != 0:
+            mtf: list[int] = []
+            for i in range(256):
+                mtf.append(i)
+            for j in range(size):
+                k: int = cmap[j]
+                v: int = mtf[k]
+                cmap[j] = v
+                while k > 0:
+                    mtf[k] = mtf[k - 1]
+                    k -= 1
+                mtf[0] = v
+        return cmap
+
+    def _switch(self, k: int) -> None:
+        """Read a block switch command for category k (0 literal, 1 command, 2 distance)."""
+        maxt: int = self.ntypes[k]
+        if maxt <= 1:
+            _fail("block switch in a category with one block type")
+        sym: int = self._sym(self.bt_t[k])
+        ln: int = self._block_len(self.bl_t[k])
+        rb0: int = self.rbt[2 * k]
+        rb1: int = self.rbt[2 * k + 1]
+        bt: int = sym - 2
+        if sym == 1:
+            bt = rb1 + 1
+        elif sym == 0:
+            bt = rb0
+        if bt >= maxt:
+            bt -= maxt
+        self.rbt[2 * k] = rb1
+        self.rbt[2 * k + 1] = bt
+        self.btype[k] = bt
+        self.blen[k] = ln
+
+    # ---- output ----------------------------------------------------------------------------
+
+    def _check_limit(self, total: int) -> None:
+        if self.max_output > 0 and total > self.max_output:
+            _fail("output exceeds the limit of " + str(self.max_output) + " bytes")
+
+    def _ring_full(self) -> None:
+        """Called when pos reached the end of the ring: grow it, or write it out and wrap."""
+        self._check_limit(self.base + self.rsize)
+        if self.rsize < self.full:
+            self.ring.resize(self.rsize * 2)
+            self.rsize <<= 1
+            self.mask = self.rsize - 1
+            return
+        self.sink.write_range(self.ring, self.fl, self.rsize - self.fl)
+        self.base += self.rsize
+        self.pos = 0
+        self.fl = 0
+
+    def _put_bytes(self, data: list[int]) -> None:
+        """Append bytes to the output through the ring."""
+        k: int = 0
+        n: int = len(data)
+        while k < n:
+            room: int = self.rsize - self.pos
+            m: int = n - k
+            if m > room:
+                m = room
+            for j in range(m):
+                self.ring[self.pos + j] = data[k + j]
+            self.pos += m
+            k += m
+            if self.pos == self.rsize:
+                self._ring_full()
+
+    def _load_dict(self) -> None:
+        """Decode the static dictionary into the module-level cache (once per process)."""
+        vals: list[int] = [0] * 128
+        alpha: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        for i in range(64):
+            vals[ord(alpha[i])] = i
+        out: list[int] = []
+        for ci in range(4):
+            s: str = DICT_B64_0
+            if ci == 1:
+                s = DICT_B64_1
+            elif ci == 2:
+                s = DICT_B64_2
+            elif ci == 3:
+                s = DICT_B64_3
+            n: int = len(s)
+            p: int = 0
+            while p < n:
+                a: int = vals[ord(s[p])]
+                b: int = vals[ord(s[p + 1])]
+                c: int = vals[ord(s[p + 2])]
+                d: int = vals[ord(s[p + 3])]
+                out.append((a << 2) | (b >> 4))
+                out.append(((b & 15) << 4) | (c >> 2))
+                out.append(((c & 3) << 6) | d)
+                p += 4
+        if len(out) != DICT_SIZE:
+            _fail("internal error: dictionary size")
+        for x in out:
+            _DICT.append(x)
+
+    def _dict_word(self, length: int, word_idx: int, tidx: int) -> list[int]:
+        """The transformed static dictionary word."""
+        if len(_DICT) == 0:
+            self._load_dict()
+        dct: list[int] = _DICT
+        woff: int = self.dict_offs[length] + word_idx * length
+        out: list[int] = []
+        p: int = TR_PRE[tidx]
+        n: int = TR_PS[p]
+        for i in range(n):
+            out.append(TR_PS[p + 1 + i])
+        t: int = TR_TYPE[tidx]
+        wl: int = length
+        if t <= 9:
+            wl -= t
+        elif t >= 12:
+            sk: int = t - 11
+            woff += sk
+            wl -= sk
+        ws: int = len(out)
+        for i2 in range(wl):
+            out.append(dct[woff + i2])
+        if wl > 0 and t == 10:
+            self._upper(out, ws)
+        elif wl > 0 and t == 11:
+            q: int = ws
+            rest: int = wl
+            while rest > 0:
+                st: int = self._upper(out, q)
+                q += st
+                rest -= st
+        p2: int = TR_SUF[tidx]
+        n2: int = TR_PS[p2]
+        for i3 in range(n2):
+            out.append(TR_PS[p2 + 1 + i3])
+        return out
+
+    def _upper(self, w: list[int], q: int) -> int:
+        c: int = w[q]
+        if c < 192:
+            if c >= 97 and c <= 122:
+                w[q] = c ^ 32
+            return 1
+        if c < 224:
+            if q + 1 < len(w):
+                w[q + 1] = w[q + 1] ^ 32
+            return 2
+        if q + 2 < len(w):
+            w[q + 2] = w[q + 2] ^ 5
+        return 3
+
+    def _copy_raw(self, n: int) -> None:
+        """Copy `n` bytes of an uncompressed meta-block to the output."""
+        while n > 0 and self.nb >= 8:
+            self._put_bytes([self.bb & 255])
+            self.bb >>= 8
+            self.nb -= 8
+            n -= 1
+        if self.pad > self.nb:
+            _fail("truncated input")
+        while n > 0:
+            if self.ip >= self.il:
+                if not self._more():
+                    _fail("truncated input")
+            m: int = n
+            if m > self.il - self.ip:
+                m = self.il - self.ip
+            room: int = self.rsize - self.pos
+            if m > room:
+                m = room
+            self.ring.copy_from(self.inp, self.ip, self.pos, m)
+            self.pos += m
+            self.ip += m
+            n -= m
+            if self.pos == self.rsize:
+                self._ring_full()
+
+    def _skip(self, n: int) -> None:
+        """Skip `n` bytes of a metadata block."""
+        while n > 0 and self.nb >= 8:
+            self.bb >>= 8
+            self.nb -= 8
+            n -= 1
+        if self.pad > self.nb:
+            _fail("truncated input")
+        while n > 0:
+            if self.ip >= self.il:
+                if not self._more():
+                    _fail("truncated input")
+            m: int = n
+            if m > self.il - self.ip:
+                m = self.il - self.ip
+            self.ip += m
+            n -= m
+
+    def _align(self) -> None:
+        """Jump to a byte boundary; the skipped bits must be zero."""
+        drop: int = self.nb & 7
+        if drop > 0:
+            if (self.bb & ((1 << drop) - 1)) != 0:
+                _fail("non-zero padding bits")
+            self.bb >>= drop
+            self.nb -= drop
+
+    # ---- stream ----------------------------------------------------------------------------
+
+    def run(self) -> int:
+        """Decode the whole stream into the sink; returns the number of bytes written."""
+        wbits: int = 16
+        if self._bits(1) != 0:
+            n: int = self._bits(3)
+            if n != 0:
+                wbits = 17 + n
+            else:
+                m: int = self._bits(3)
+                if m == 1:
+                    _fail("large-window streams are not supported")
+                elif m == 0:
+                    wbits = 17
+                else:
+                    wbits = 8 + m
+        self.full = 1 << wbits
+        self.wmax = self.full - 16
+        self.rsize = 4096
+        if self.rsize > self.full:
+            self.rsize = self.full
+        self.mask = self.rsize - 1
+        self.ring = [0] * self.rsize
+        last: bool = False
+        while not last:
+            last = self._meta_block()
+        self._align()
+        if self.pad > self.nb:
+            _fail("truncated input")
+        left: int = (self.nb - self.pad) // 8 + (self.il - self.ip) + (self.src_size - self.src_pos)
+        if left > 0:
+            _fail("data after the end of the stream")
+        total: int = self.base + self.pos
+        self._check_limit(total)
+        if self.pos > self.fl:
+            self.sink.write_range(self.ring, self.fl, self.pos - self.fl)
+        self.fl = self.pos
+        return total
+
+    def _meta_block(self) -> bool:
+        is_last: bool = self._bits(1) == 1
+        if is_last:
+            if self._bits(1) == 1:
+                return True
+        nib: int = self._bits(2)
+        if nib == 3:
+            if self._bits(1) != 0:
+                _fail("reserved bit set in a metadata block")
+            nbytes: int = self._bits(2)
+            skip: int = 0
+            for i in range(nbytes):
+                b: int = self._bits(8)
+                if i + 1 == nbytes and nbytes > 1 and b == 0:
+                    _fail("metadata length has a spare byte")
+                skip |= b << (8 * i)
+            if nbytes > 0:
+                skip += 1
+            self._align()
+            self._skip(skip)
+            return is_last
+        nibbles: int = nib + 4
+        mlen: int = 0
+        for i2 in range(nibbles):
+            d: int = self._bits(4)
+            if i2 + 1 == nibbles and nibbles > 4 and d == 0:
+                _fail("meta-block length has a spare nibble")
+            mlen |= d << (4 * i2)
+        mlen += 1
+        uncompressed: bool = False
+        if not is_last:
+            uncompressed = self._bits(1) == 1
+        if uncompressed:
+            self._align()
+            self._copy_raw(mlen)
+            return is_last
+        self._compressed(mlen)
+        return is_last
+
+    def _compressed(self, mlen: int) -> None:
+        # block types and block lengths of the three categories
+        self.T = []
+        self.ntypes = [1, 1, 1]
+        self.btype = [0, 0, 0]
+        self.blen = [16777216, 16777216, 16777216]
+        self.rbt = [1, 0, 1, 0, 1, 0]
+        for k in range(3):
+            nt: int = self._varlen8() + 1
+            self.ntypes[k] = nt
+            if nt >= 2:
+                self.bt_t[k] = self._read_code(nt + 2, nt + 2)
+                self.bl_t[k] = self._read_code(26, 26)
+                self.blen[k] = self._block_len(self.bl_t[k])
+        npostfix: int = self._bits(2)
+        ndirect: int = self._bits(4) << npostfix
+        self.npostfix = npostfix
+        self.cmode = []
+        for i in range(self.ntypes[0]):
+            self.cmode.append(self._bits(2) * 512)
+        lcm: list[int] = self._context_map(self.ntypes[0] << 6)
+        nltrees: int = lcm[self.ntypes[0] << 6]
+        dcm: list[int] = self._context_map(self.ntypes[2] << 2)
+        ndtrees: int = dcm[self.ntypes[2] << 2]
+        # trivial literal block types: every context of the type uses the same tree
+        self.ltriv = []
+        for bt in range(self.ntypes[0]):
+            same: int = 1
+            first: int = lcm[bt << 6]
+            for j in range(64):
+                if lcm[(bt << 6) + j] != first:
+                    same = 0
+            self.ltriv.append(same)
+        ltrees: list[int] = []
+        for i2 in range(nltrees):
+            ltrees.append(self._read_code(256, 256))
+        self.cmd_t = []
+        for i3 in range(self.ntypes[1]):
+            self.cmd_t.append(self._read_code(704, 704))
+        alpha: int = 16 + ndirect + (24 << (npostfix + 1))
+        dtrees: list[int] = []
+        for i4 in range(ndtrees):
+            dtrees.append(self._read_code(alpha, alpha))
+        self.lit_map = []
+        for i5 in range(self.ntypes[0] << 6):
+            self.lit_map.append(ltrees[lcm[i5]])
+        self.dist_map = []
+        for i6 in range(self.ntypes[2] << 2):
+            self.dist_map.append(dtrees[dcm[i6]])
+        # distance code lookup (extra bits and base offset per distance symbol)
+        self.dist_xb = [0] * (alpha + 4)
+        self.dist_off = [0] * (alpha + 4)
+        di: int = 16
+        for j2 in range(ndirect):
+            self.dist_off[di] = j2 + 1
+            di += 1
+        dbits: int = 1
+        half: int = 0
+        post: int = 1 << npostfix
+        while di < alpha:
+            dbase: int = ndirect + ((((2 + half) << dbits) - 4) << npostfix) + 1
+            for j3 in range(post):
+                self.dist_xb[di] = dbits
+                self.dist_off[di] = dbase + j3
+                di += 1
+            dbits += half
+            half ^= 1
+        self._commands(mlen)
+
+    def _read_cmd(self, ct: int) -> int:
+        """Read an insert-and-copy command with the tree at `ct`. Returns the insert length, the
+        copy length << 26, the copy length context << 52 and the implicit-distance flag << 54."""
+        bb: int = self.bb
+        nb: int = self.nb
+        ip: int = self.ip
+        il: int = self.il
+        inp: list[int] = self.inp
+        T: list[int] = self.T
+        if nb < 16:
+            if ip + 4 <= il:
+                bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                ip += 4
+                nb += 32
+            else:
+                self.bb = bb
+                self.nb = nb
+                self.ip = ip
+                self._fill(32)
+                bb = self.bb
+                nb = self.nb
+                ip = self.ip
+                il = self.il
+        e: int = T[ct + (bb & 255)]
+        w: int = e >> 16
+        if w > 8:
+            e = T[ct + (e & 65535) + ((bb >> 8) & ((1 << (w - 8)) - 1))]
+            w = (e >> 16) + 8
+        bb >>= w
+        nb -= w
+        cs: int = e & 65535
+        if nb < 32:
+            if ip + 4 <= il:
+                bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                ip += 4
+                nb += 32
+            else:
+                self.bb = bb
+                self.nb = nb
+                self.ip = ip
+                self._fill(32)
+                bb = self.bb
+                nb = self.nb
+                ip = self.ip
+                il = self.il
+        xb: int = self.ci_bits[cs]
+        ins: int = self.ci_off[cs] + (bb & ((1 << xb) - 1))
+        bb >>= xb
+        nb -= xb
+        if nb < 32:
+            if ip + 4 <= il:
+                bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                ip += 4
+                nb += 32
+            else:
+                self.bb = bb
+                self.nb = nb
+                self.ip = ip
+                self._fill(32)
+                bb = self.bb
+                nb = self.nb
+                ip = self.ip
+                il = self.il
+        xb = self.cc_bits[cs]
+        cpy: int = self.cc_off[cs] + (bb & ((1 << xb) - 1))
+        bb >>= xb
+        nb -= xb
+        self.bb = bb
+        self.nb = nb
+        self.ip = ip
+        return ins | (cpy << 26) | (self.c_ctx[cs] << 52) | (self.c_imp[cs] << 54)
+
+    def _read_dist(self, dt: int) -> int:
+        """Read a distance symbol with the tree at `dt`. Returns the symbol when it is a short
+        code (below 16), else the distance with bit 40 set."""
+        bb: int = self.bb
+        nb: int = self.nb
+        ip: int = self.ip
+        il: int = self.il
+        inp: list[int] = self.inp
+        T: list[int] = self.T
+        if nb < 16:
+            if ip + 4 <= il:
+                bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                ip += 4
+                nb += 32
+            else:
+                self.bb = bb
+                self.nb = nb
+                self.ip = ip
+                self._fill(32)
+                bb = self.bb
+                nb = self.nb
+                ip = self.ip
+                il = self.il
+        e: int = T[dt + (bb & 255)]
+        w: int = e >> 16
+        if w > 8:
+            e = T[dt + (e & 65535) + ((bb >> 8) & ((1 << (w - 8)) - 1))]
+            w = (e >> 16) + 8
+        bb >>= w
+        nb -= w
+        dc: int = e & 65535
+        if dc < 16:
+            self.bb = bb
+            self.nb = nb
+            self.ip = ip
+            return dc
+        if nb < 32:
+            if ip + 4 <= il:
+                bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                ip += 4
+                nb += 32
+            else:
+                self.bb = bb
+                self.nb = nb
+                self.ip = ip
+                self._fill(32)
+                bb = self.bb
+                nb = self.nb
+                ip = self.ip
+        xb: int = self.dist_xb[dc]
+        dist: int = self.dist_off[dc] + ((bb & ((1 << xb) - 1)) << self.npostfix)
+        bb >>= xb
+        nb -= xb
+        self.bb = bb
+        self.nb = nb
+        self.ip = ip
+        return dist | 1099511627776
+
+    def _lits_triv(self, pos: int, n: int, lt: int) -> None:
+        """Decode n literals with the single tree at `lt` into the ring from `pos`."""
+        bb: int = self.bb
+        nb: int = self.nb
+        ip: int = self.ip
+        il: int = self.il
+        inp: list[int] = self.inp
+        T: list[int] = self.T
+        ring: list[int] = self.ring
+        end: int = pos + n
+        while pos < end:
+            if nb < 16:
+                if ip + 4 <= il:
+                    bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                    ip += 4
+                    nb += 32
+                else:
+                    self.bb = bb
+                    self.nb = nb
+                    self.ip = ip
+                    self._fill(32)
+                    bb = self.bb
+                    nb = self.nb
+                    ip = self.ip
+                    il = self.il
+            e: int = T[lt + (bb & 255)]
+            w: int = e >> 16
+            if w > 8:
+                e = T[lt + (e & 65535) + ((bb >> 8) & ((1 << (w - 8)) - 1))]
+                w = (e >> 16) + 8
+            bb >>= w
+            nb -= w
+            ring[pos] = e & 65535
+            pos += 1
+        self.bb = bb
+        self.nb = nb
+        self.ip = ip
+
+    def _lits_ctx(self, pos: int, n: int, lcm: int, lmb: int) -> None:
+        """Decode n literals into the ring from `pos`, the tree chosen by the context of the two
+        previous bytes: lit_map[lcm + context], lmb the offset of the context mode in CTX_LUT."""
+        bb: int = self.bb
+        nb: int = self.nb
+        ip: int = self.ip
+        il: int = self.il
+        inp: list[int] = self.inp
+        T: list[int] = self.T
+        ring: list[int] = self.ring
+        lut: list[int] = CTX_LUT
+        lit_map: list[int] = self.lit_map
+        mask: int = self.mask
+        p1: int = ring[(pos - 1) & mask]
+        p2: int = ring[(pos - 2) & mask]
+        lmb2: int = lmb + 256
+        end: int = pos + n
+        while pos < end:
+            if nb < 16:
+                if ip + 4 <= il:
+                    bb |= (inp[ip] | (inp[ip + 1] << 8) | (inp[ip + 2] << 16) | (inp[ip + 3] << 24)) << nb
+                    ip += 4
+                    nb += 32
+                else:
+                    self.bb = bb
+                    self.nb = nb
+                    self.ip = ip
+                    self._fill(32)
+                    bb = self.bb
+                    nb = self.nb
+                    ip = self.ip
+                    il = self.il
+            lt: int = lit_map[lcm + (lut[lmb + p1] | lut[lmb2 + p2])]
+            e: int = T[lt + (bb & 255)]
+            w: int = e >> 16
+            if w > 8:
+                e = T[lt + (e & 65535) + ((bb >> 8) & ((1 << (w - 8)) - 1))]
+                w = (e >> 16) + 8
+            bb >>= w
+            nb -= w
+            p2 = p1
+            p1 = e & 65535
+            ring[pos] = p1
+            pos += 1
+        self.bb = bb
+        self.nb = nb
+        self.ip = ip
+
+    def _commands(self, mlen: int) -> None:
+        """The command loop of a compressed meta-block: insert literals, copy or dictionary word."""
+        cmd_t: list[int] = self.cmd_t
+        dist_map: list[int] = self.dist_map
+        lit_map: list[int] = self.lit_map
+        ltriv: list[int] = self.ltriv
+        cmode: list[int] = self.cmode
+        ring: list[int] = self.ring
+        pos: int = self.pos
+        rsize: int = self.rsize
+        mask: int = self.mask
+        wmax: int = self.wmax
+        d0: int = self.d0
+        d1: int = self.d1
+        d2: int = self.d2
+        d3: int = self.d3
+        remaining: int = mlen
+        bl_l: int = self.blen[0]
+        bl_c: int = self.blen[1]
+        bl_d: int = self.blen[2]
+        lbt: int = self.btype[0]
+        dbt: int = self.btype[2]
+        lcm: int = lbt << 6
+        lmb: int = cmode[lbt]
+        trivial: int = ltriv[lbt]
+        ct: int = cmd_t[self.btype[1]]
+        packed: int = 0
+        ins: int = 0
+        cpy: int = 0
+        dctx: int = 0
+        k: int = 0
+        n: int = 0
+        room: int = 0
+        s: int = 0
+        xb: int = 0
+        r: int = 0
+        dist: int = 0
+        push: int = 0
+        maxd: int = 0
+        word: list[int] = []
+        while True:
+            if self.pad > self.nb:
+                _fail("truncated input")
+            if bl_c == 0:
+                self._switch(1)
+                bl_c = self.blen[1]
+                ct = cmd_t[self.btype[1]]
+            bl_c -= 1
+            packed = self._read_cmd(ct)
+            ins = packed & 67108863
+            cpy = (packed >> 26) & 67108863
+            dctx = (packed >> 52) & 3
+            if ins > remaining:
+                _fail("insert length exceeds the meta-block")
+            remaining -= ins
+            k = ins
+            while k > 0:
+                if bl_l == 0:
+                    self._switch(0)
+                    bl_l = self.blen[0]
+                    lbt = self.btype[0]
+                    lcm = lbt << 6
+                    lmb = cmode[lbt]
+                    trivial = ltriv[lbt]
+                n = k
+                if n > bl_l:
+                    n = bl_l
+                room = rsize - pos
+                if n > room:
+                    n = room
+                bl_l -= n
+                k -= n
+                if trivial == 1:
+                    self._lits_triv(pos, n, lit_map[lcm])
+                else:
+                    self._lits_ctx(pos, n, lcm, lmb)
+                pos += n
+                if pos == rsize:
+                    self.pos = pos
+                    self._ring_full()
+                    pos = self.pos
+                    rsize = self.rsize
+                    mask = self.mask
+                    ring = self.ring
+            if remaining <= 0:
+                break
+            push = 0
+            if ((packed >> 54) & 1) == 1:
+                dist = d0
+            else:
+                if bl_d == 0:
+                    self._switch(2)
+                    bl_d = self.blen[2]
+                    dbt = self.btype[2]
+                bl_d -= 1
+                r = self._read_dist(dist_map[(dbt << 2) + dctx])
+                if r >= 1099511627776:
+                    dist = r - 1099511627776
+                    push = 1
+                elif r < 4:
+                    if r == 0:
+                        dist = d0
+                    elif r == 1:
+                        dist = d1
+                        push = 1
+                    elif r == 2:
+                        dist = d2
+                        push = 1
+                    else:
+                        dist = d3
+                        push = 1
+                else:
+                    if r < 10:
+                        dist = d0
+                        s = r - 4
+                    else:
+                        dist = d1
+                        s = r - 10
+                    if s == 0:
+                        dist -= 1
+                    elif s == 1:
+                        dist += 1
+                    elif s == 2:
+                        dist -= 2
+                    elif s == 3:
+                        dist += 2
+                    elif s == 4:
+                        dist -= 3
+                    else:
+                        dist += 3
+                    push = 1
+                    if dist <= 0:
+                        dist = 2147483647
+            maxd = self.base + pos
+            if maxd > wmax:
+                maxd = wmax
+            if dist > maxd:
+                # static dictionary reference
+                if dist > _MAX_DIST:
+                    _fail("invalid backward reference distance")
+                if cpy < 4 or cpy > 24:
+                    _fail("dictionary reference with an invalid length")
+                s = dist - maxd - 1
+                xb = DICT_SIZE_BITS[cpy]
+                if (s >> xb) >= 121:
+                    _fail("invalid dictionary transform")
+                word = self._dict_word(cpy, s & ((1 << xb) - 1), s >> xb)
+                if len(word) == 0 and dist <= 120:
+                    _fail("empty dictionary word")
+                if len(word) > remaining:
+                    _fail("dictionary word exceeds the meta-block")
+                remaining -= len(word)
+                self.pos = pos
+                self._put_bytes(word)
+                pos = self.pos
+                rsize = self.rsize
+                mask = self.mask
+                ring = self.ring
+            else:
+                if cpy > remaining:
+                    _fail("copy length exceeds the meta-block")
+                remaining -= cpy
+                if push == 1:
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                k = cpy
+                while k > 0:
+                    n = k
+                    room = rsize - pos
+                    if n > room:
+                        n = room
+                    _lz_copy(ring, pos, dist, n, rsize, mask)
+                    pos += n
+                    k -= n
+                    if pos == rsize:
+                        self.pos = pos
+                        self._ring_full()
+                        pos = self.pos
+                        rsize = self.rsize
+                        mask = self.mask
+                        ring = self.ring
+            if remaining <= 0:
+                break
+        self.pos = pos
+        self.d0 = d0
+        self.d1 = d1
+        self.d2 = d2
+        self.d3 = d3
+        if self.pad > self.nb:
+            _fail("truncated input")
+
+
+def _lz_copy(ring: list[int], pos: int, dist: int, n: int, rsize: int, mask: int) -> None:
+    """Copy n bytes to ring[pos:] from `dist` bytes back, front to back, so that a distance
+    shorter than n repeats the pattern. The caller makes sure pos + n <= rsize."""
+    s: int = (pos - dist) & mask
+    if n < 16 or (dist < n and pos < dist):
+        d: int = pos
+        q: int = s
+        e: int = pos + n
+        while d < e:
+            ring[d] = ring[q]
+            d += 1
+            q = (q + 1) & mask
+        return
+    if dist >= n:
+        if s + n <= rsize:
+            ring.copy_from(ring, s, pos, n)
+        else:
+            m: int = rsize - s
+            ring.copy_from(ring, s, pos, m)
+            ring.copy_from(ring, 0, pos + m, n - m)
+        return
+    if dist == 1:
+        ring.fill(ring[s], pos, n)
+        return
+    ring.copy_from(ring, s, pos, dist)
+    done: int = dist
+    while done < n:
+        c: int = n - done
+        if c > done:
+            c = done
+        ring.copy_from(ring, s, pos + done, c)
+        done += c
+
+
+def brotli_decompress_ints(data: list[int], max_output: int = 0) -> list[int]:
+    """Decode one Brotli stream held as byte values in a `list[int]` (what tigr_fs reads and
+    writes). `max_output` (0 means no limit) is the most output accepted. Raises ValueError for
+    corrupt or truncated input, data after the stream, or output over the limit."""
+    sink: MemSink = MemSink()
+    dec: BrotliDecoder = BrotliDecoder(MemSource(data), sink, max_output)
+    dec.run()
+    return sink.result()
+
+
+def brotli_decompress(data: list[u8], max_output: int = 0) -> list[u8]:
+    """Decode one Brotli stream held in a `list[u8]`; same as brotli_decompress_ints, with one
+    copy of the input and one of the output."""
+    raw: list[int] = []
+    raw.resize(len(data))
+    for i in range(len(data)):
+        raw[i] = int(data[i])
+    out: list[int] = brotli_decompress_ints(raw, max_output)
+    res: list[u8] = []
+    for j in range(len(out)):
+        res.append(u8(out[j]))
+    return res

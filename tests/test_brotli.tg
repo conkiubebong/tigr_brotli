@@ -1,0 +1,146 @@
+"""tigr_brotli unit tests: reference vectors, every dictionary transform, window wrap, metadata
+blocks, damaged and truncated streams, limits and mutation fuzzing.
+
+Build and run (native; the file tests are in tests/test_files.tg):
+    daomai build tests/test_brotli.tg -o test_brotli.exe --path . --path tests
+    test_brotli.exe
+"""
+
+from brotli import brotli_decompress, brotli_decompress_ints
+from vectors import V_EMPTY, V_ONE, TEXT_EXPECT, V_TEXT, V_TEXT_Q1, RAW_EXPECT, V_RAW
+from vectors import FLUSH_LEN, FLUSH_HASH, V_FLUSH, TRANSFORMS_LEN, TRANSFORMS_HASH, V_TRANSFORMS
+from vectors import WINDOW10_LEN, WINDOW10_HASH, V_WINDOW10, V_METADATA
+
+
+def digest(data: list[int]) -> int:
+    h: int = 0
+    for b in data:
+        h = (h * 31 + b) % 1000000007
+    return h
+
+
+def rejects(data: list[int], cap: int = 4194304) -> bool:
+    try:
+        brotli_decompress_ints(data, cap)
+    except ValueError:
+        return True
+    return False
+
+
+def text_codes(s: str) -> list[int]:
+    out: list[int] = []
+    for i in range(len(s)):
+        out.append(ord(s[i]))
+    return out
+
+
+def check_prefixes(name: str, v: list[int]) -> None:
+    for cut in range(0, len(v)):
+        assert rejects(v[0:cut]), name + ": a strict prefix was accepted"
+
+
+def fuzz(v: list[int], rounds: int, seed: int) -> int:
+    """Damage a few bytes of v; every mutant must decode or raise ValueError. Returns the
+    number that still decoded."""
+    x: int = seed
+    survived: int = 0
+    for r in range(rounds):
+        m: list[int] = v[0:len(v)]
+        for k in range(1 + r % 3):
+            x = (x * 48271) % 2147483647
+            idx: int = x % len(m)
+            x = (x * 48271) % 2147483647
+            if (r & 1) == 0:
+                m[idx] = m[idx] ^ (1 << (x % 8))
+            else:
+                m[idx] = (x >> 4) & 255
+        try:
+            brotli_decompress_ints(m, 2097152)
+            survived += 1
+        except ValueError:
+            pass
+    return survived
+
+
+def main() -> None:
+    assert brotli_decompress_ints(V_EMPTY) == []
+    assert brotli_decompress_ints(V_ONE) == [65]
+    want: list[int] = text_codes(TEXT_EXPECT)
+    assert brotli_decompress_ints(V_TEXT) == want
+    assert brotli_decompress_ints(V_TEXT_Q1) == want
+    assert brotli_decompress_ints(V_RAW) == RAW_EXPECT
+    f: list[int] = brotli_decompress_ints(V_FLUSH)
+    assert len(f) == FLUSH_LEN and digest(f) == FLUSH_HASH
+    t: list[int] = brotli_decompress_ints(V_TRANSFORMS)
+    assert len(t) == TRANSFORMS_LEN and digest(t) == TRANSFORMS_HASH
+    w: list[int] = brotli_decompress_ints(V_WINDOW10)
+    assert len(w) == WINDOW10_LEN and digest(w) == WINDOW10_HASH
+    assert brotli_decompress_ints(V_METADATA) == [120, 121, 122]
+    # the list[u8] entry point
+    raw: list[u8] = []
+    for b in V_TEXT:
+        raw.append(u8(b))
+    got: list[u8] = brotli_decompress(raw)
+    assert len(got) == len(want)
+    for i in range(len(want)):
+        assert int(got[i]) == want[i]
+    # every strict prefix is truncated input
+    check_prefixes("empty", V_EMPTY)
+    check_prefixes("text", V_TEXT)
+    check_prefixes("raw", V_RAW)
+    check_prefixes("flush", V_FLUSH)
+    check_prefixes("window10", V_WINDOW10)
+    check_prefixes("metadata", V_METADATA)
+    check_prefixes("transforms", V_TRANSFORMS)
+    # data after the stream
+    extras: list[int] = [0, 1, 255]
+    for extra in extras:
+        longer: list[int] = V_TEXT[0:len(V_TEXT)]
+        longer.append(extra)
+        assert rejects(longer)
+    assert rejects(V_EMPTY + [0])
+    # output limit: exactly the size passes, one byte less fails
+    assert len(brotli_decompress_ints(V_TEXT, len(want))) == len(want)
+    assert rejects(V_TEXT, len(want) - 1)
+    assert rejects(V_TRANSFORMS, TRANSFORMS_LEN - 1)
+    assert rejects(V_WINDOW10, WINDOW10_LEN - 1)
+    # large-window streams are refused
+    assert rejects([0x11, 0x00, 0x00, 0x00])
+    # a reserved bit and non-zero padding in the metadata block header
+    bad: list[int] = V_METADATA[0:len(V_METADATA)]
+    bad[0] = bad[0] | 16
+    assert rejects(bad)
+    bad = V_METADATA[0:len(V_METADATA)]
+    bad[1] = bad[1] | 128
+    assert rejects(bad)
+    # non-zero padding after the last block
+    bad = V_EMPTY + []
+    assert len(bad) == 1
+    bad[0] = bad[0] | 128
+    assert rejects(bad)
+    # random bytes
+    seed: int = 12345
+    for r in range(300):
+        junk: list[int] = []
+        seed = (seed * 48271) % 2147483647
+        for j in range(1 + (seed % 48)):
+            seed = (seed * 48271) % 2147483647
+            junk.append((seed >> 8) & 255)
+        assert len(junk) > 0
+        try:
+            brotli_decompress_ints(junk, 1048576)
+        except ValueError:
+            pass
+    # mutation fuzz: never a trap, always a result or ValueError
+    total: int = 0
+    total += fuzz(V_TEXT, 4000, 1)
+    total += fuzz(V_TEXT_Q1, 2000, 2)
+    total += fuzz(V_RAW, 2000, 3)
+    total += fuzz(V_FLUSH, 3000, 4)
+    total += fuzz(V_WINDOW10, 3000, 5)
+    total += fuzz(V_METADATA, 2000, 6)
+    total += fuzz(V_TRANSFORMS, 3000, 7)
+    print("PASS tigr_brotli unit tests;", total, "of 19000 mutants still decoded")
+
+
+main()

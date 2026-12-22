@@ -1,0 +1,77 @@
+"""tigr_brotli file API tests: decode to files, window wrap through the file sink, errors.
+
+Native build (the file API calls kernel32):
+    daomai build tests/test_files.tg -o test_files.exe --path . --path tests --path ../tigr_fs --path ../tigr_win32
+    test_files.exe
+"""
+
+import tigrfs_windows as fs
+from brotli import brotli_decompress_ints
+from brotli.files import brotli_file_decompress
+from vectors import V_EMPTY, TEXT_EXPECT, V_TEXT, RAW_EXPECT, V_RAW, TRANSFORMS_LEN, TRANSFORMS_HASH, V_TRANSFORMS
+from vectors import WINDOW10_LEN, WINDOW10_HASH, V_WINDOW10, V_METADATA
+
+
+def digest(data: list[int]) -> int:
+    h: int = 0
+    for b in data:
+        h = (h * 31 + b) % 1000000007
+    return h
+
+
+def fails(src: str, dst: str, cap: int = 0) -> bool:
+    try:
+        brotli_file_decompress(src, dst, cap)
+    except ValueError:
+        return True
+    return False
+
+
+def main() -> None:
+    dir: str = fs.make_temp_dir("", "tigr_brotli_test")
+    src: str = fs.path_join(dir, "in.br")
+    dst: str = fs.path_join(dir, "out.bin")
+    fs.write_file(src, V_TEXT)
+    assert brotli_file_decompress(src, dst) == len(TEXT_EXPECT)
+    out: list[int] = fs.read_file(dst)
+    assert len(out) == len(TEXT_EXPECT)
+    for i in range(len(out)):
+        assert out[i] == ord(TEXT_EXPECT[i])
+    # an existing destination is replaced
+    fs.write_file(dst, [1, 2, 3, 4, 5] * 1000)
+    assert brotli_file_decompress(src, dst) == len(TEXT_EXPECT)
+    assert len(fs.read_file(dst)) == len(TEXT_EXPECT)
+    # empty output, uncompressed block, metadata block
+    fs.write_file(src, V_EMPTY)
+    assert brotli_file_decompress(src, dst) == 0
+    assert len(fs.read_file(dst)) == 0
+    fs.write_file(src, V_RAW)
+    assert brotli_file_decompress(src, dst) == len(RAW_EXPECT)
+    assert fs.read_file(dst) == RAW_EXPECT
+    fs.write_file(src, V_METADATA)
+    assert brotli_file_decompress(src, dst) == 3
+    assert fs.read_file(dst) == [120, 121, 122]
+    # transforms, and a 1 KiB window that wraps many times through the file sink
+    fs.write_file(src, V_TRANSFORMS)
+    assert brotli_file_decompress(src, dst) == TRANSFORMS_LEN
+    assert digest(fs.read_file(dst)) == TRANSFORMS_HASH
+    fs.write_file(src, V_WINDOW10)
+    assert brotli_file_decompress(src, dst) == WINDOW10_LEN
+    got: list[int] = fs.read_file(dst)
+    assert digest(got) == WINDOW10_HASH and got == brotli_decompress_ints(V_WINDOW10)
+    # errors
+    assert fails(fs.path_join(dir, "missing.br"), dst)
+    fs.write_file(src, V_TEXT[0:len(V_TEXT) - 1])
+    assert fails(src, dst)
+    longer: list[int] = V_TEXT[0:len(V_TEXT)]
+    longer.append(0)
+    fs.write_file(src, longer)
+    assert fails(src, dst)
+    fs.write_file(src, V_TEXT)
+    assert fails(src, dst, len(TEXT_EXPECT) - 1)
+    assert brotli_file_decompress(src, dst, len(TEXT_EXPECT)) == len(TEXT_EXPECT)
+    fs.remove_all(dir)
+    print("PASS tigr_brotli file tests")
+
+
+main()

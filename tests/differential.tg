@@ -1,0 +1,63 @@
+"""tigr_brotli differential test: decode every NAME.br of a corpus directory in memory and as a
+file, and compare with NAME.raw.
+
+Make the corpus with tests/reference/python/make_vectors.py. Native build (the file API calls
+kernel32):
+    daomai build tests/differential.tg -o differential.exe --path . --path ../tigr_fs --path ../tigr_win32
+    differential.exe CORPUSDIR
+"""
+
+import sys
+import time
+import tigrfs_windows as fs
+from brotli import brotli_decompress_ints
+from brotli.files import brotli_file_decompress
+
+
+def same(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+def main(args: list[str]) -> None:
+    dir: str = args[0]
+    tmp: str = fs.path_join(dir, "differential.tmp")
+    names: list[str] = []
+    for e in fs.read_dir(dir):
+        n: str = e.name
+        if n.endswith(".br"):
+            names.append(n[0:len(n) - 3])
+    ok: int = 0
+    bad: int = 0
+    total: int = 0
+    mem_s: float = 0.0
+    file_s: float = 0.0
+    for name in names:
+        comp: list[int] = fs.read_file(fs.path_join(dir, name + ".br"))
+        want: list[int] = fs.read_file(fs.path_join(dir, name + ".raw"))
+        t0: float = time.monotonic()
+        got: list[int] = brotli_decompress_ints(comp)
+        t1: float = time.monotonic()
+        written: int = brotli_file_decompress(fs.path_join(dir, name + ".br"), tmp)
+        t2: float = time.monotonic()
+        back: list[int] = fs.read_file(tmp)
+        good: bool = same(got, want) and written == len(want) and same(back, want)
+        mem_s += t1 - t0
+        file_s += t2 - t1
+        total += len(want)
+        if good:
+            ok += 1
+        else:
+            bad += 1
+            print("FAIL", name, len(got), written, len(want))
+    fs.remove_file(tmp)
+    print("differential:", ok, "ok,", bad, "failed;", total, "bytes; in memory", mem_s, "s, file API", file_s, "s")
+    if bad > 0:
+        raise ValueError("differential test failed")
+
+
+main(sys.argv[1:])

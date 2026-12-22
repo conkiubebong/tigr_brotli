@@ -1,0 +1,118 @@
+"""Decode Brotli files to files, a piece at a time.
+
+The compressed file is read in 1 MiB pieces into the decoder's input buffer and the output goes
+from the ring buffer of the stream's window size (16 MiB of output at most, held as a list of
+ints) to the file at every wrap, so outputs of many gigabytes do not sit in memory. Windows build: uses
+`win32.file` of `tigr_win32`; native builds only (`daomai build`).
+"""
+
+import mem
+from win32.file import File, open_read, create, FILE_BEGIN
+from win32.errors import error_text
+from brotli import BrotliSource, BrotliSink, BrotliDecoder
+
+
+_PIECE: int = 1048576
+
+
+class FileSource(BrotliSource):
+    """A file read by range."""
+    f: File
+    path: str
+    total: int
+    at: int
+    block: int
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.f = open_read(path)
+        if not self.f.valid:
+            raise ValueError("tigr_brotli: cannot open " + path + ": " + error_text(self.f.code))
+        self.total = self.f.size()
+        if self.total < 0:
+            raise ValueError("tigr_brotli: cannot size " + path)
+        self.at = 0
+        self.block = mem.alloc(_PIECE)
+
+    def read_into(self, buf: list[int], off: int, n: int) -> int:
+        if n > _PIECE:
+            n = _PIECE
+        if off != self.at:
+            if not self.f.seek(off, FILE_BEGIN):
+                raise ValueError("tigr_brotli: cannot seek in " + self.path)
+            self.at = off
+        done: int = 0
+        while done < n:
+            got: int = self.f.read_block(self.block + done, n - done)
+            if got < 0:
+                raise ValueError("tigr_brotli: cannot read " + self.path + ": " + error_text(self.f.code))
+            if got == 0:
+                break
+            done += got
+        blk: int = self.block
+        for i in range(done):
+            buf[i] = mem.read_u8(blk + i)
+        self.at += done
+        return done
+
+    def size(self) -> int:
+        return self.total
+
+    def close(self) -> None:
+        self.f.close()
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0
+
+
+class FileSink(BrotliSink):
+    """A file written from its start, in order."""
+    f: File
+    path: str
+    block: int
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.f = create(path)
+        if not self.f.valid:
+            raise ValueError("tigr_brotli: cannot create " + path + ": " + error_text(self.f.code))
+        self.block = mem.alloc(_PIECE)
+
+    def write_range(self, buf: list[int], start: int, n: int) -> None:
+        blk: int = self.block
+        at: int = start
+        end: int = start + n
+        while at < end:
+            m: int = end - at
+            if m > _PIECE:
+                m = _PIECE
+            for i in range(m):
+                mem.write_u8(blk + i, buf[at + i])
+            if not self.f.write_block(blk, m):
+                raise ValueError("tigr_brotli: cannot write " + self.path + ": " + error_text(self.f.code))
+            at += m
+
+    def close(self) -> None:
+        self.f.close()
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0
+
+def brotli_file_decompress(src: str, dst: str, max_output: int = 0) -> int:
+    """Decode the Brotli stream in file `src` into file `dst` (created or replaced). Returns
+    the number of bytes written. `max_output` (0 means no limit) is the most output accepted.
+    Raises ValueError for corrupt or truncated input, data after the stream, output over the
+    limit or a file error; `dst` then holds the part decoded before the error."""
+    source: FileSource = FileSource(src)
+    sink: FileSink = FileSink(dst)
+    dec: BrotliDecoder = BrotliDecoder(source, sink, max_output)
+    total: int = 0
+    try:
+        total = dec.run()
+    except ValueError:
+        sink.close()
+        source.close()
+        raise
+    sink.close()
+    source.close()
+    return total
