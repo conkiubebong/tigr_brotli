@@ -7,6 +7,7 @@
 | Whole-stream decode | `brotli_decompress`, `brotli_decompress_ints` | windows-x64 |
 | Streaming decode with custom source/sink | `BrotliDecoder`, `BrotliSource`, `BrotliSink`, `MemSource`, `MemSink` | windows-x64 |
 | File decode, sliding window | `brotli.files.brotli_file_decompress` | windows-x64 |
+| File compression (greedy LZ77, about reference quality 1 to 3) | `brotli.encode_files.brotli_file_compress` | windows-x64 |
 | Static dictionary and 121 transforms | internal (`brotli.dictdata`, `brotli.tables`) | windows-x64 |
 
 Public import: `brotli`; install with `daomai install tigr_brotli-0.1.0`.
@@ -24,4 +25,4 @@ Public import: `brotli`; install with `daomai install tigr_brotli-0.1.0`.
 
 ## Not covered
 
-Large-window streams (above 24 bits), custom dictionaries, compression.
+Large-window streams (above 24 bits), custom dictionaries.

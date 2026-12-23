@@ -1,0 +1,52 @@
+"""Round trip of the compressor (native build, Windows): whole file and joined ranges."""
+import tigrfs_windows as fs
+from brotli.encode import CHUNK
+from brotli.encode_files import brotli_file_compress, brotli_file_compress_range, brotli_file_join
+from brotli.files import brotli_file_decompress
+
+
+def sample(n: int) -> list[int]:
+    out: list[int] = []
+    seed: int = 7
+    words: str = "android system vendor ro.build=true lib64/ "
+    while len(out) < n:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        if seed % 5 == 0:
+            out.append((seed >> 16) & 255)
+        else:
+            start: int = seed % 30
+            for k in range(3 + seed % 11):
+                out.append(ord(words[start + k]))
+    return out[0:n]
+
+
+def main() -> None:
+    work: str = fs.make_temp_dir("", "br-enc-")
+    src: str = fs.path_join(work, "in")
+    br: str = fs.path_join(work, "out.br")
+    back: str = fs.path_join(work, "back")
+    failed: int = 0
+    for n in [0, 1, 2, 5, 131072, 131073, CHUNK + 1000]:
+        data: list[int] = sample(n)
+        fs.write_file(src, data)
+        brotli_file_compress(src, br)
+        brotli_file_decompress(br, back)
+        if fs.read_file(back) != data:
+            print("FAIL whole " + str(n))
+            failed += 1
+    # two ranges joined are the same bytes as one pass
+    whole: list[int] = fs.read_file(br)
+    parts: list[str] = [fs.path_join(work, "p0"), fs.path_join(work, "p1")]
+    brotli_file_compress_range(src, 0, CHUNK, parts[0], True)
+    brotli_file_compress_range(src, CHUNK, 1000, parts[1], False)
+    brotli_file_join(parts, br)
+    if fs.read_file(br) != whole:
+        print("FAIL joined ranges")
+        failed += 1
+    fs.remove_all(work)
+    if failed > 0:
+        raise ValueError("tests failed")
+    print("encode tests passed")
+
+
+main()

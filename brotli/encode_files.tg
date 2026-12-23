@@ -1,0 +1,105 @@
+"""Compress a file, or one range of it, into a Brotli file (Windows, native builds).
+
+To use several CPU cores, give each process its own range with `brotli_file_compress_range` and
+join the outputs with `brotli_file_join`: cut at multiples of `CHUNK` and the result is byte for
+byte what one process would write. (Threads are not used: Tigr's stack check can trap on a
+secondary thread.)"""
+
+import mem
+from win32.file import File, open_read, create, FILE_BEGIN
+from win32.errors import error_text
+from brotli.encode import Encoder, CHUNK
+
+
+def _fail(what: str, f: File) -> None:
+    raise ValueError("tigr_brotli: " + what + " " + f.path + ": " + error_text(f.code))
+
+
+def brotli_file_compress_range(src: str, off: int, length: int, dst: str, first: bool) -> int:
+    """Compress `length` bytes of `src` from `off` into `dst` (created or replaced): a byte
+    aligned piece of a stream. `first` marks the piece that starts the stream. Returns the
+    bytes written. Raises ValueError on a file error or when `src` is too short."""
+    source: File = open_read(src)
+    if not source.valid:
+        _fail("cannot open", source)
+    if not source.seek(off, FILE_BEGIN):
+        _fail("cannot seek in", source)
+    sink: File = create(dst)
+    if not sink.valid:
+        _fail("cannot create", sink)
+    enc: Encoder = Encoder()
+    data: int = mem.alloc(CHUNK + 16)
+    out: int = mem.alloc(CHUNK + CHUNK // 512 + 1024)
+    total: int = 0
+    left: int = length
+    head: bool = first
+    while left > 0:
+        want: int = min(left, CHUNK)
+        got: int = 0
+        while got < want:
+            r: int = source.read_block(data + got, want - got)
+            if r < 0:
+                _fail("cannot read", source)
+            if r == 0:
+                raise ValueError("tigr_brotli: " + src + " is shorter than the range")
+            got += r
+        n: int = enc.chunk(data, got, out, head)
+        if not sink.write_block(out, n):
+            _fail("cannot write", sink)
+        total += n
+        left -= got
+        head = False
+    mem.free(data)
+    mem.free(out)
+    source.close()
+    sink.close()
+    return total
+
+
+def brotli_file_join(parts: list[str], dst: str) -> int:
+    """Join pieces made by `brotli_file_compress_range` (in order, the first one marked
+    `first`) into the stream `dst`; no pieces gives the empty stream. Returns its size."""
+    sink: File = create(dst)
+    if not sink.valid:
+        _fail("cannot create", sink)
+    block: int = mem.alloc(1048576)
+    total: int = 0
+    for p in parts:
+        f: File = open_read(p)
+        if not f.valid:
+            _fail("cannot open", f)
+        while True:
+            n: int = f.read_block(block, 1048576)
+            if n < 0:
+                _fail("cannot read", f)
+            if n == 0:
+                break
+            if not sink.write_block(block, n):
+                _fail("cannot write", sink)
+            total += n
+        f.close()
+    # The final empty block; an empty stream also needs its window bits: one byte 0x06.
+    mem.write_u8(block, 6 if len(parts) == 0 else 3)
+    if not sink.write_block(block, 1):
+        _fail("cannot write", sink)
+    mem.free(block)
+    sink.close()
+    return total + 1
+
+
+def brotli_file_compress(src: str, dst: str) -> int:
+    """Compress file `src` into `dst` in this process. Returns the compressed size."""
+    source: File = open_read(src)
+    if not source.valid:
+        _fail("cannot open", source)
+    size: int = source.size()
+    source.close()
+    parts: list[str] = []
+    if size > 0:
+        parts.append(dst + ".part")
+        brotli_file_compress_range(src, 0, size, parts[0], True)
+    total: int = brotli_file_join(parts, dst)
+    for p in parts:
+        leftover: File = create(p)    # no delete here: leave it empty for the caller
+        leftover.close()
+    return total

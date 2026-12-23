@@ -1,0 +1,477 @@
+"""Brotli (RFC 7932) compressor over raw memory blocks.
+
+A fast greedy LZ77 (one hash probe plus the last distance) with one Huffman tree per category and
+meta-block; no static dictionary, context modelling or block splitting. Roughly the ratio of the
+reference encoder at quality 1 to 3.
+
+Input is cut into chunks that are compressed independently, so they can run on separate threads.
+Each chunk ends with an empty metadata block, which leaves it byte aligned: the chunk outputs
+concatenated, followed by one `0x03` byte, are one valid stream."""
+
+import mem
+
+CHUNK: int = 4194304
+META: int = 131072
+MAX_DISTANCE: int = 4194288          # window bits 22
+HASH_SIZE: int = 131072
+
+
+class Encoder:
+    """Buffers of one compressing thread; reuse it for chunk after chunk."""
+    src: int
+    dst: int
+    op: int                          # bytes written to dst
+    acc: int
+    nb: int
+    last: int                        # last distance sent in this chunk (0: none)
+    table: list[int]
+    ins: list[int]
+    cop: list[int]
+    dis: list[int]
+    n_cmd: int
+    lit_h: list[int]
+    cmd_h: list[int]
+    dst_h: list[int]
+    lit_len: list[int]
+    lit_code: list[int]
+    cmd_len: list[int]
+    cmd_code: list[int]
+    dst_len: list[int]
+    dst_code: list[int]
+    ins_base: list[int]
+    ins_extra: list[int]
+    cop_base: list[int]
+    cop_extra: list[int]
+
+    def __init__(self) -> None:
+        self.src = 0
+        self.dst = 0
+        self.op = 0
+        self.acc = 0
+        self.nb = 0
+        self.last = 0
+        self.table = [0] * HASH_SIZE
+        self.ins = [0] * (META // 4 + 4)
+        self.cop = [0] * (META // 4 + 4)
+        self.dis = [0] * (META // 4 + 4)
+        self.n_cmd = 0
+        self.lit_h = [0] * 256
+        self.cmd_h = [0] * 704
+        self.dst_h = [0] * 64
+        self.lit_len = [0] * 256
+        self.lit_code = [0] * 256
+        self.cmd_len = [0] * 704
+        self.cmd_code = [0] * 704
+        self.dst_len = [0] * 64
+        self.dst_code = [0] * 64
+        self.ins_base = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+        self.ins_extra = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+        self.cop_base = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+        self.cop_extra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+
+    # ------------------------------------------------------------- bits
+
+    def put(self, n: int, v: int) -> None:
+        """Append the low n (<= 24) bits of v."""
+        self.acc |= v << self.nb
+        self.nb += n
+        if self.nb >= 32:
+            mem.write_u32(self.dst + self.op, self.acc & 4294967295)
+            self.op += 4
+            self.acc >>= 32
+            self.nb -= 32
+
+    def align(self) -> None:
+        """Pad to a byte boundary and write out what is buffered."""
+        while self.nb > 0:
+            mem.write_u8(self.dst + self.op, self.acc & 255)
+            self.op += 1
+            self.acc >>= 8
+            self.nb -= 8
+        self.nb = 0
+        self.acc = 0
+
+    def _meta_head(self, m: int, raw: bool) -> None:
+        nib: int = 4
+        while m - 1 >= (1 << (4 * nib)):
+            nib += 1
+        self.put(1, 0)                # ISLAST
+        self.put(2, nib - 4)
+        self.put(4 * nib, m - 1)
+        self.put(1, 1 if raw else 0)
+
+    # ------------------------------------------------------------- LZ77
+
+    def _parse(self, start: int, end: int) -> None:
+        """Fill ins/cop/dis with the commands of src[start:end]."""
+        src: int = self.src
+        p: int = start
+        lit: int = start
+        miss: int = 0
+        k: int = 0
+        last: int = self.last
+        while p + 4 <= end:
+            here: int = mem.read_u32(src + p)
+            d: int = 0
+            if last != 0 and mem.read_u32(src + p - last) == here:
+                d = last
+            h: int = ((here * 506832829) & 4294967295) >> 15
+            c: int = self.table[h]
+            self.table[h] = p + 1
+            if d == 0 and c != 0:
+                q: int = c - 1
+                if p - q <= MAX_DISTANCE and mem.read_u32(src + q) == here:
+                    d = p - q
+            if d == 0:
+                p += 1 + (miss >> 6)
+                miss += 1
+                continue
+            n: int = 4
+            while p + n + 8 <= end and mem.read_i64(src + p + n) == mem.read_i64(src + p + n - d):
+                n += 8
+            while p + n < end and mem.read_u8(src + p + n) == mem.read_u8(src + p + n - d):
+                n += 1
+            if n < 5 and d > 65535 and d != last:
+                p += 1
+                continue
+            while p > lit and p - d > 0 and mem.read_u8(src + p - 1) == mem.read_u8(src + p - 1 - d):
+                p -= 1
+                n += 1
+            self.ins[k] = p - lit
+            self.cop[k] = n
+            self.dis[k] = d
+            k += 1
+            last = d
+            p += n
+            lit = p
+            miss = 0
+            if p + 4 <= end:
+                q2: int = p - 2
+                self.table[((mem.read_u32(src + q2) * 506832829) & 4294967295) >> 15] = q2 + 1
+        if lit < end:
+            self.ins[k] = end - lit
+            self.cop[k] = 0
+            self.dis[k] = 0
+            k += 1
+        self.n_cmd = k
+
+    def _ins_code(self, v: int) -> int:
+        if v < 6:
+            return v
+        c: int = 6
+        while c < 23 and self.ins_base[c + 1] <= v:
+            c += 1
+        return c
+
+    def _cop_code(self, v: int) -> int:
+        if v < 10:
+            return v - 2
+        c: int = 8
+        while c < 23 and self.cop_base[c + 1] <= v:
+            c += 1
+        return c
+
+    # ------------------------------------------------------------- meta-block
+
+    def _symbols(self, start: int, emit: bool) -> int:
+        """Walk the commands: count symbols (emit False; returns the extra bits
+        they need) or write them."""
+        src: int = self.src
+        p: int = start
+        last: int = self.last
+        extra: int = 0
+        i: int = 0
+        while i < self.n_cmd:
+            il: int = self.ins[i]
+            cl: int = self.cop[i]
+            d: int = self.dis[i]
+            ic: int = self._ins_code(il)
+            cc: int = self._cop_code(cl) if cl != 0 else 0
+            implicit: bool = (d == last or cl == 0) and ic < 8 and cc < 16
+            low: int = ((ic & 7) << 3) | (cc & 7)
+            sym: int = 0
+            if implicit:
+                sym = (64 if cc >= 8 else 0) + low
+            else:
+                sym = _cell(ic >> 3, cc >> 3) + low
+            dsym: int = -1
+            dbits: int = 0
+            dval: int = 0
+            if cl != 0 and not implicit:
+                if d == last:
+                    dsym = 0
+                else:
+                    v: int = d + 3
+                    nb: int = 1
+                    while (v >> (nb + 2)) != 0:
+                        nb += 1
+                    prefix: int = (v >> nb) & 1
+                    dsym = 16 + 2 * (nb - 1) + prefix
+                    dbits = nb
+                    dval = v - ((2 + prefix) << nb)
+            if emit:
+                self.put(self.cmd_len[sym], self.cmd_code[sym])
+                if self.ins_extra[ic] != 0:
+                    self.put(self.ins_extra[ic], il - self.ins_base[ic])
+                if cl != 0 and self.cop_extra[cc] != 0:
+                    self.put(self.cop_extra[cc], cl - self.cop_base[cc])
+                end: int = p + il
+                while p < end:
+                    b: int = mem.read_u8(src + p)
+                    self.put(self.lit_len[b], self.lit_code[b])
+                    p += 1
+                if dsym >= 0:
+                    self.put(self.dst_len[dsym], self.dst_code[dsym])
+                    if dbits != 0:
+                        self.put(dbits, dval)
+            else:
+                self.cmd_h[sym] += 1
+                extra += self.ins_extra[ic]
+                if cl != 0:
+                    extra += self.cop_extra[cc]
+                end2: int = p + il
+                while p < end2:
+                    self.lit_h[mem.read_u8(src + p)] += 1
+                    p += 1
+                if dsym >= 0:
+                    self.dst_h[dsym] += 1
+                    extra += dbits
+            p += cl
+            if cl != 0:
+                last = d
+            i += 1
+        if emit:
+            self.last = last
+        return extra
+
+    def _meta(self, start: int, end: int) -> None:
+        m: int = end - start
+        self._parse(start, end)
+        for a in range(256):
+            self.lit_h[a] = 0
+        for b in range(704):
+            self.cmd_h[b] = 0
+        for c in range(64):
+            self.dst_h[c] = 0
+        bits: int = self._symbols(start, False)
+        _huffman(self.lit_h, 15, self.lit_len)
+        _huffman(self.cmd_h, 15, self.cmd_len)
+        _huffman(self.dst_h, 15, self.dst_len)
+        for a2 in range(256):
+            bits += self.lit_h[a2] * self.lit_len[a2]
+        for b2 in range(704):
+            bits += self.cmd_h[b2] * self.cmd_len[b2]
+        for c2 in range(64):
+            bits += self.dst_h[c2] * self.dst_len[c2]
+        if bits + 1600 >= m * 8:
+            self._raw(start, end)
+            return
+        _canonical(self.lit_len, self.lit_code)
+        _canonical(self.cmd_len, self.cmd_code)
+        _canonical(self.dst_len, self.dst_code)
+        self._meta_head(m, False)
+        self.put(1, 0)                # one literal block type
+        self.put(1, 0)                # one insert-and-copy block type
+        self.put(1, 0)                # one distance block type
+        self.put(6, 0)                # NPOSTFIX 0, NDIRECT 0
+        self.put(2, 0)                # context mode
+        self.put(1, 0)                # one literal tree
+        self.put(1, 0)                # one distance tree
+        self._tree(self.lit_h, self.lit_len, 8)
+        self._tree(self.cmd_h, self.cmd_len, 10)
+        self._tree(self.dst_h, self.dst_len, 6)
+        self._symbols(start, True)
+
+    def _raw(self, start: int, end: int) -> None:
+        """An uncompressed meta-block (the distance state does not change)."""
+        self._meta_head(end - start, True)
+        self.align()
+        p: int = start
+        out: int = self.dst + self.op
+        while p + 8 <= end:
+            mem.write_i64(out, mem.read_i64(self.src + p))
+            out += 8
+            p += 8
+        while p < end:
+            mem.write_u8(out, mem.read_u8(self.src + p))
+            out += 1
+            p += 1
+        self.op += end - start
+
+    def _tree(self, hist: list[int], lens: list[int], alphabet_bits: int) -> None:
+        """Write a prefix code (RFC 7932 3.4 / 3.5)."""
+        used: int = 0
+        top: int = 0
+        i: int = 0
+        while i < len(hist):
+            if hist[i] != 0:
+                used += 1
+                top = i
+            i += 1
+        if used <= 1:
+            self.put(2, 1)            # simple code
+            self.put(2, 0)            # one symbol
+            self.put(alphabet_bits, top)
+            return
+        freq: list[int] = [0] * 18
+        k: int = 0
+        while k <= top:
+            freq[lens[k]] += 1
+            k += 1
+        clen: list[int] = [0] * 18
+        ccode: list[int] = [0] * 18
+        distinct: int = 0
+        only: int = 0
+        for s in range(18):
+            if freq[s] != 0:
+                distinct += 1
+                only = s
+        if distinct == 1:
+            clen[only] = 3
+        else:
+            _huffman(freq, 5, clen)
+            _canonical(clen, ccode)
+        self.put(2, 0)                # complex code, nothing skipped
+        order: list[int] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        fixed_bits: list[int] = [0, 7, 3, 2, 1, 15]
+        fixed_len: list[int] = [2, 4, 3, 2, 2, 4]
+        space: int = 32
+        for s2 in order:
+            v: int = clen[s2]
+            self.put(fixed_len[v], fixed_bits[v])
+            if v != 0:
+                space -= 32 >> v
+                if space <= 0:
+                    break
+        if distinct == 1:
+            return                    # every length takes no bits
+        j: int = 0
+        while j <= top:
+            self.put(clen[lens[j]], ccode[lens[j]])
+            j += 1
+
+    # ------------------------------------------------------------- chunk
+
+    def chunk(self, src: int, n: int, dst: int, first: bool) -> int:
+        """Compress n (<= CHUNK) bytes at `src` into `dst`, which must hold
+        n + n // 512 + 1024 bytes. Returns the bytes written, byte aligned."""
+        self.src = src
+        self.dst = dst
+        self.op = 0
+        self.acc = 0
+        self.nb = 0
+        self.last = 0
+        for i in range(HASH_SIZE):
+            self.table[i] = 0
+        if first:
+            self.put(4, 11)           # WBITS 22: bit 1, then 22 - 17
+        p: int = 0
+        while p < n:
+            e: int = p + META
+            if e > n:
+                e = n
+            self._meta(p, e)
+            p = e
+        self.put(6, 6)                # empty metadata block
+        self.align()
+        return self.op
+
+
+def _cell(ig: int, cg: int) -> int:
+    """First insert-and-copy symbol (explicit distance) for the code groups."""
+    k: int = ig * 3 + cg
+    if k == 0:
+        return 128
+    if k == 1:
+        return 192
+    if k == 2:
+        return 384
+    if k == 3:
+        return 256
+    if k == 4:
+        return 320
+    if k == 5:
+        return 512
+    if k == 6:
+        return 448
+    if k == 7:
+        return 576
+    return 640
+
+
+def _huffman(freq: list[int], limit: int, lens: list[int]) -> None:
+    """Code lengths (<= limit) for the symbols with a non-zero frequency; a
+    single symbol gets length 0."""
+    n: int = len(freq)
+    for a in range(n):
+        lens[a] = 0
+    floor: int = 1
+    while True:
+        leaves: list[int] = []
+        for s in range(n):
+            if freq[s] != 0:
+                leaves.append(max(freq[s], floor) * 1024 + s)
+        count: int = len(leaves)
+        if count < 2:
+            return
+        leaves.sort()
+        weight: list[int] = [0] * (2 * count)
+        parent: list[int] = [0] * (2 * count)
+        for i in range(count):
+            weight[i] = leaves[i] >> 10
+        li: int = 0
+        ni: int = count
+        node: int = count
+        while node < 2 * count - 1:
+            total: int = 0
+            for side in range(2):
+                pick: int = 0
+                if li < count and (ni >= node or weight[li] <= weight[ni]):
+                    pick = li
+                    li += 1
+                else:
+                    pick = ni
+                    ni += 1
+                total += weight[pick]
+                parent[pick] = node
+            weight[node] = total
+            node += 1
+        depth: list[int] = [0] * (2 * count)
+        j: int = 2 * count - 3
+        deepest: int = 0
+        while j >= 0:
+            depth[j] = depth[parent[j]] + 1
+            if depth[j] > deepest:
+                deepest = depth[j]
+            j -= 1
+        if deepest <= limit:
+            for t in range(count):
+                lens[leaves[t] & 1023] = depth[t]
+            return
+        floor *= 2
+
+
+def _canonical(lens: list[int], codes: list[int]) -> None:
+    """Canonical codes of the lengths, bit reversed for LSB-first output."""
+    counts: list[int] = [0] * 16
+    for a in lens:
+        counts[a] += 1
+    counts[0] = 0
+    nxt: list[int] = [0] * 16
+    code: int = 0
+    for b in range(1, 16):
+        code = (code + counts[b - 1]) << 1
+        nxt[b] = code
+    s: int = 0
+    while s < len(lens):
+        ln: int = lens[s]
+        if ln == 0:
+            codes[s] = 0
+        else:
+            c: int = nxt[ln]
+            nxt[ln] = c + 1
+            r: int = 0
+            for k in range(ln):
+                r = (r << 1) | ((c >> k) & 1)
+            codes[s] = r
+        s += 1

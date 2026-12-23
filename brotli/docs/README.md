@@ -60,3 +60,6 @@ Native release build: vendor.new.dat.br 548 MB to 697 MB in 12.3 s (about 57 MB/
 
 - `brotli: ...` ValueError: the input is not a complete Brotli stream, or it carries trailing bytes. Android `.br` ROM files are a single stream.
 - Slow under `daomai run`: use `daomai build --release`.
+## Encoder
+
+`brotli.encode_files`: `brotli_file_compress(src, dst)`; `brotli_file_compress_range(src, off, length, dst, first)` and `brotli_file_join(parts, dst)` let several processes compress one file in parts.
